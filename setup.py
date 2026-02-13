@@ -64,6 +64,7 @@ setup_args = {
          "nglview.theme": ["*"],
          "nglview.nbextension": ["*"],
          "nglview.labextension": ["*"],
+         "nglview.static": ["*"],
      },
     'data_files': data_files,
     'install_requires': [
@@ -83,6 +84,7 @@ setup_args = {
         "ase": ["ase"],
         "htmd": ["htmd"],
         "qcelemental": ["qcelemental"],
+        "anywidget": ["anywidget>=0.9.0"],
     },
     'packages': find_packages(),
     'zip_safe': False,

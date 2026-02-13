@@ -43,3 +43,10 @@ def _jupyter_nbextension_paths():
 
 __all__ = ['NGLWidget', 'write_html'
           ] + widget.__all__ + adaptor.__all__ + show.__all__
+
+# Optional anywidget support (for marimo and other anywidget hosts)
+try:
+    from .widget_anywidget import NGLAnyWidget
+    __all__.append('NGLAnyWidget')
+except ImportError:
+    pass

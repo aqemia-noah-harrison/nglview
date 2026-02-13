@@ -1,7 +1,7 @@
 import threading
 import time
 import ipywidgets as widgets
-from traitlets import Bool, Integer, observe, Unicode
+from traitlets import Bool, Integer, Unicode
 from .remote_thread import RemoteCallThread
 from IPython.display import display
 import numpy as np
@@ -25,7 +25,6 @@ class WidgetBase(widgets.DOMWidget):
         # Extract recognized arguments
         recognized_kwargs = {k: v for k, v in kwargs.items() if k in self.trait_names()}
         super().__init__(**recognized_kwargs)
-        self._initialize_threads()
 
     def _initialize_threads(self):
         self._remote_call_thread = RemoteCallThread(self, registered_funcs=[])
@@ -46,7 +45,6 @@ class WidgetBase(widgets.DOMWidget):
     def handle_resize(self):
         self._js("this.plugin.handleResize()")
 
-    @observe('loaded')
     def on_loaded(self, change):
         # trick for firefox on Linux
         time.sleep(0.1)
@@ -146,7 +144,6 @@ class WidgetBase(widgets.DOMWidget):
 
         self.send(msg, buffers=buffers)
 
-    @observe('frame')
     def _on_frame_changed(self, change):
         self._set_coordinates(change['new'])
 
