@@ -80,6 +80,9 @@ class NGLController {
   _ngl_focused: number = 0;
   _synced_model_ids: string[] = [];
   _synced_repr_model_ids: string[] = [];
+  _receivedCustomLoadFile = false;
+  _archiveReplayScheduled = false;
+  _archiveReplayCompleted = false;
   pickingInfoEl: HTMLElement;
 
   // For player
@@ -132,40 +135,81 @@ class NGLController {
     const width = this.model.get("_view_width") || "100%";
     const height = this.model.get("_view_height") || "400px";
 
-    // Create a wrapper div with explicit dimensions, then pass it
-    // directly to NGL.Stage so the WebGL canvas renders inside it.
-    const wrapper = document.createElement("div");
-    wrapper.style.width = width;
-    wrapper.style.height = height;
-    wrapper.style.position = "relative";
-    wrapper.style.resize = "both";
-    wrapper.style.overflow = "hidden";
-    this.el.appendChild(wrapper);
-
-    this.stage = new (NGL as any).Stage(wrapper);
-    this.container = wrapper;
-    stageParams["backgroundColor"] = "lightgray";
+    // Match ipywidgets frontend behavior: construct Stage first, then
+    // append its viewer container to the host element.
+    this.stage = new (NGL as any).Stage(undefined);
+    this.container = this.stage.viewer.container as HTMLElement;
+    this.el.appendChild(this.container);
+    this.container.style.position = "relative";
+    this.container.style.overflow = "hidden";
+    this.container.style.width = width;
+    this.container.style.height = height;
     this.stage.setParameters(stageParams);
+    this.patchMouseObserverForShadowDOM();
 
     // Use ResizeObserver to keep NGL in sync with container size
     const ro = new ResizeObserver(() => {
       this.stage.handleResize();
     });
-    ro.observe(wrapper);
-
-    // DEBUG: load a test structure directly to verify NGL renders
-    this.stage.loadFile("rcsb://1crn", { defaultRepresentation: true }).then(() => {
-      this.stage.autoView();
-      console.log("NGL DEBUG: test structure loaded successfully");
-    }).catch((err: any) => {
-      console.error("NGL DEBUG: failed to load test structure", err);
-    });
+    ro.observe(this.el);
 
     if (this.isEmbedded()) {
       this.handleEmbed();
     } else {
       this.requestUpdateStageParameters();
       this.serialize_camera_orientation();
+    }
+  }
+
+  /**
+   * Fix NGL mouse interaction inside Shadow DOM (e.g. marimo).
+   *
+   * NGL's MouseObserver attaches mouse/wheel/touch listeners on `document`
+   * and every handler gates on `event.target === this.domElement` (the canvas).
+   * Inside a Shadow DOM, events that cross the shadow boundary get *retargeted*
+   * so event.target becomes the shadow host — never the canvas.  Every event
+   * therefore fails the target check and is silently dropped.
+   *
+   * Fix: remove NGL's document-level listeners and re-attach them directly on
+   * the canvas.  Events originating on the canvas will then have the correct
+   * target without crossing any shadow boundary.
+   */
+  patchMouseObserverForShadowDOM() {
+    const mo = this.stage.mouseObserver;
+    if (!mo) return;
+
+    const canvas = mo.domElement as HTMLElement;
+    if (!canvas) return;
+
+    // Ensure pointer events flow through to the canvas
+    this.el.style.setProperty("pointer-events", "auto", "important");
+    this.container.style.setProperty("pointer-events", "auto", "important");
+    canvas.style.setProperty("pointer-events", "auto", "important");
+    canvas.style.touchAction = "none";
+    this.container.style.touchAction = "none";
+
+    const opts: AddEventListenerOptions = { passive: false };
+
+    // The bound handler references stored on the MouseObserver instance
+    const handlers: Array<[string, EventListener]> = [
+      ["mousewheel",         mo._onMousewheel],
+      ["wheel",              mo._onMousewheel],
+      ["MozMousePixelScroll", mo._onMousewheel],
+      ["mousemove",          mo._onMousemove],
+      ["mousedown",          mo._onMousedown],
+      ["mouseup",            mo._onMouseup],
+      ["contextmenu",        mo._onContextmenu],
+      ["touchstart",         mo._onTouchstart],
+      ["touchend",           mo._onTouchend],
+      ["touchmove",          mo._onTouchmove],
+    ];
+
+    for (const [event, handler] of handlers) {
+      // Remove from document (where NGL attached them)
+      document.removeEventListener(event, handler);
+      // Re-attach on the canvas itself.  Events will have
+      // target === canvas, satisfying NGL's internal checks.
+      canvas.addEventListener(event, handler, opts);
     }
   }
 
@@ -364,6 +408,7 @@ class NGLController {
       const component = this.stage.compList[msg.args[0]];
       this.stage.removeComponent(component);
     } else if (msg.methodName === "loadFile") {
+      this._receivedCustomLoadFile = true;
       await this._handleStageLoadFile(msg);
     } else {
       this.stage[msg.methodName].apply(this.stage, new_args);
@@ -481,8 +526,13 @@ class NGLController {
     }
 
     const loadfile_list: Promise<any>[] = [];
-    for (const msg of ngl_msg_archive) {
-      if (msg.methodName === "loadFile") {
+    for (const archivedMsg of ngl_msg_archive) {
+      if (archivedMsg.methodName === "loadFile") {
+        // Do not mutate archived messages in-place.
+        const msg = {
+          ...archivedMsg,
+          kwargs: { ...(archivedMsg.kwargs || {}) },
+        };
         if (msg.kwargs && msg.kwargs.defaultRepresentation) {
           msg.kwargs.defaultRepresentation = false;
         }
@@ -504,6 +554,14 @@ class NGLController {
       this.model.get("_ngl_repr_dict")
     );
     this.handleResize();
+  }
+
+  async replayArchiveForInteractive() {
+    const ngl_msg_archive = this.model.get("_ngl_msg_archive") || [];
+    if (!ngl_msg_archive.length) return;
+    for (const msg of ngl_msg_archive) {
+      await this.on_msg(msg);
+    }
   }
 
   // -- Representations --
@@ -921,6 +979,24 @@ class NGLController {
       this.handleEmbed();
     }
 
+    // anywidget fallback: if backend->frontend custom messages are not delivered,
+    // replay archived messages once so initial structures still load.
+    if (!this.isEmbedded() && !this._archiveReplayScheduled) {
+      this._archiveReplayScheduled = true;
+      setTimeout(() => {
+        const archived = this.model.get("_ngl_msg_archive") || [];
+        if (
+          !this._receivedCustomLoadFile &&
+          this.stage.compList.length === 0 &&
+          archived.length > 0 &&
+          !this._archiveReplayCompleted
+        ) {
+          this._archiveReplayCompleted = true;
+          this.replayArchiveForInteractive();
+        }
+      }, 800);
+    }
+
     const ngl_view_ids = this.model.get("_ngl_view_id") || [];
     ngl_view_ids.push(this.ngl_view_id);
     this.model.send({ type: "updateIDs", data: ngl_view_ids });
@@ -932,6 +1008,9 @@ class NGLController {
       this._playInterval = null;
     }
     if (this.stage) {
+      // NGL's dispose calls mouseObserver.dispose() which removes document
+      // listeners.  Our patched canvas-level listeners are cleaned up when
+      // the canvas element is removed from the DOM.
       this.stage.dispose();
     }
   }

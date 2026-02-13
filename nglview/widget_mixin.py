@@ -169,10 +169,10 @@ class NGLWidgetMixin:
         self.observe(self._update_background_color, names=['background'])
 
     def _initialize_threads(self):
-        self._handle_msg_thread = threading.Thread(
-            target=self.on_msg, args=(self._handle_nglview_custom_msg,))
-        self._handle_msg_thread.daemon = True
-        self._handle_msg_thread.start()
+        # Register custom message callback immediately to avoid races where
+        # the frontend sends `request_loaded` before a background thread runs.
+        self.on_msg(self._handle_nglview_custom_msg)
+        self._handle_msg_thread = None
         self._remote_call_thread = RemoteCallThread(
             self,
             registered_funcs=['loadFile', 'replaceStructure', '_exportImage'])
